@@ -8,12 +8,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const EDIT_MODELS: &[&str] = &[
-    "gpt-image-2",
-    "gpt-image-2.5-flare",
-    "gpt-image-2.5-sunburst",
-];
-// Keep working generation aliases available without silently changing their model or cost.
+#[cfg(test)]
 pub const MODELS: &[&str] = &[
     "gpt-image-2",
     "gpt-image-2.5-flare",
@@ -25,7 +20,12 @@ pub const MODELS: &[&str] = &[
 pub fn supports_extended_quality(model: &str) -> bool {
     matches!(
         model,
-        "gpt-image-2.5" | "gpt-image-2.5-flare" | "gpt-image-2.5-sunburst"
+        "gpt-image-2.5"
+            | "gpt-image-2.5-flare"
+            | "gpt-image-2.5-sunburst"
+            | "gpt-image-2.6"
+            | "gpt-image-2.6-flare"
+            | "gpt-image-2.6-sunburst"
     )
 }
 pub const QUALITIES: &[&str] = &["auto", "low", "medium", "high", "xhigh", "max"];
@@ -63,8 +63,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            base_url: "https://rightapi.ai/v1".into(),
-            model: MODELS[0].into(),
+            base_url: "https://api.initapi.ai/v1".into(),
+            model: "gpt-image-2.5".into(),
             quality: "auto".into(),
             size: "1024x1024".into(),
             format: "png".into(),
@@ -74,13 +74,8 @@ impl Default for Settings {
 
 impl Settings {
     pub fn normalize_model(&mut self) {
-        if !MODELS.contains(&self.model.as_str()) {
-            self.model = if self.model.starts_with("gpt-image-2.5-") {
-                "gpt-image-2.5"
-            } else {
-                MODELS[0]
-            }
-            .into();
+        if self.model.trim().is_empty() {
+            self.model = "gpt-image-2.5".into();
         }
         if !supports_extended_quality(&self.model)
             && matches!(self.quality.as_str(), "xhigh" | "max")
@@ -98,9 +93,9 @@ impl Settings {
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            bail!("请输入完整的 HTTP(S) API 地址，例如 https://rightapi.ai/v1");
+            bail!("请输入完整的 HTTP(S) API 地址，例如 https://api.initapi.ai/v1");
         }
-        if !MODELS.contains(&self.model.as_str()) {
+        if self.model.trim().is_empty() {
             bail!("请选择支持的模型");
         }
         if !QUALITIES.contains(&self.quality.as_str()) {
@@ -126,15 +121,8 @@ impl Settings {
         )
     }
 
-    pub fn validate_for(&self, mode: Mode) -> Result<()> {
-        self.validate()?;
-        if mode != Mode::Generate && !EDIT_MODELS.contains(&self.model.as_str()) {
-            bail!(
-                "{} 未列入接口文档的图片编辑模型。请在右侧模型中选择 gpt-image-2、gpt-image-2.5-flare 或 gpt-image-2.5-sunburst 后再提交；原有文生图模型保持可用。",
-                self.model
-            );
-        }
-        Ok(())
+    pub fn validate_for(&self, _mode: Mode) -> Result<()> {
+        self.validate()
     }
 }
 
@@ -554,11 +542,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn credential() -> Result<keyring::Entry> {
-    keyring::Entry::new("AIDRAW.RightAPI", "api-key").context("无法访问系统凭据管理器")
+    keyring::Entry::new("AIDRAW.InitAPI", "api-key").context("无法访问系统凭据管理器")
 }
 
 pub fn load_api_key() -> String {
-    std::env::var("RIGHTAPI_API_KEY")
+    std::env::var("INITAPI_API_KEY")
         .ok()
         .filter(|k| !k.trim().is_empty())
         .or_else(|| credential().ok()?.get_password().ok())
@@ -739,10 +727,7 @@ mod tests {
             assert_eq!(settings.model, *model);
             settings.validate_for(Mode::Generate).unwrap();
             for mode in [Mode::Edit, Mode::Batch] {
-                assert_eq!(
-                    settings.validate_for(mode).is_ok(),
-                    EDIT_MODELS.contains(model)
-                );
+                assert!(settings.validate_for(mode).is_ok());
             }
         }
         settings.model = "gpt-image-2.5-sunburst".into();

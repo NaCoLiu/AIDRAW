@@ -41,6 +41,30 @@ pub struct Api {
 }
 
 impl Api {
+    pub fn models(&self, settings: &Settings, key: &str) -> Result<Vec<String>> {
+        let value = response_json(
+            self.client
+                .get(settings.endpoint("models"))
+                .bearer_auth(key)
+                .send()
+                .context("无法获取模型列表")?,
+        )?;
+        let mut models: Vec<String> = value
+            .get("data")
+            .and_then(Value::as_array)
+            .context("模型列表缺少 data 数组")?
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        models.sort();
+        models.dedup();
+        if models.is_empty() {
+            bail!("当前密钥没有可用模型");
+        }
+        Ok(models)
+    }
     pub fn new() -> Result<Self> {
         Ok(Self {
             client: Client::builder()
@@ -63,7 +87,7 @@ impl Api {
     ) -> Result<()> {
         job.settings.validate()?;
         if key.trim().is_empty() {
-            bail!("请先在设置中填写 RightAPI API Key");
+            bail!("请先在设置中填写 InitAPI API Key");
         }
         if canceled.load(Ordering::Relaxed) {
             return Ok(());
@@ -133,7 +157,7 @@ impl Api {
             if started.elapsed() >= self.timeout {
                 bail!("任务等待已超过 10 分钟。可稍后点击「继续查询」，无需重复生成。");
             }
-            let mut url = reqwest::Url::parse(&job.settings.endpoint("tasks/"))?;
+            let mut url = reqwest::Url::parse(&job.settings.endpoint("images/tasks/"))?;
             url.path_segments_mut()
                 .map_err(|_| anyhow::anyhow!("API 地址无效"))?
                 .pop_if_empty()
@@ -186,10 +210,10 @@ impl Api {
         let settings = &job.settings;
         settings.validate_for(job.mode)?;
         let response = match job.mode {
-            Mode::Generate => self.client.post(settings.endpoint("images/generations")).bearer_auth(key)
-                .json(&json!({"model": settings.model, "prompt": job.prompt, "async": true,
+            Mode::Generate => self.client.post(settings.endpoint("images/generations/async")).bearer_auth(key)
+                .json(&json!({"model": settings.model, "prompt": job.prompt,
                     "n": 1, "size": settings.size, "quality": settings.quality, "output_format": settings.format}))
-                .send().context("无法连接 RightAPI")?,
+                .send().context("无法连接 InitAPI")?,
             Mode::Edit | Mode::Batch => {
                 if job.mode == Mode::Batch && job.references.len() != 1 {
                     bail!("批量任务必须且只能包含一张原图");
@@ -208,13 +232,13 @@ impl Api {
                         image::ImageFormat::WebP => "image/webp",
                         _ => bail!("参考图片仅支持 PNG、JPEG 或 WebP"),
                     };
-                    images.push(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
+                    images.push(json!({"image_url": format!("data:{mime};base64,{}", STANDARD.encode(bytes))}));
                 }
                 // Use the documented JSON data URL form: bool/number fields retain their
                 // types, and upload handling no longer depends on filenames or multipart parsing.
-                self.client.post(settings.endpoint("images/edits")).bearer_auth(key)
-                    .json(&json!({"model": settings.model, "prompt": job.prompt, "image": images,
-                        "async": true, "n": 1, "size": settings.size, "quality": settings.quality,
+                self.client.post(settings.endpoint("images/edits/async")).bearer_auth(key)
+                    .json(&json!({"model": settings.model, "prompt": job.prompt, "images": images,
+                         "n": 1, "size": settings.size, "quality": settings.quality,
                         "output_format": settings.format}))
                     .send().context("无法提交图片编辑请求")?
             }
@@ -226,6 +250,17 @@ impl Api {
     }
 
     fn download(&self, url: &str, job: &Job) -> Result<ImageAsset> {
+        if url.starts_with("data:") {
+            let (header, encoded) = url.split_once(',').context("图片 data URL 格式错误")?;
+            if !header.ends_with(";base64") {
+                bail!("图片 data URL 必须使用 base64 编码");
+            }
+            if encoded.len() > 140 * 1024 * 1024 {
+                bail!("返回图片超过 100 MB");
+            }
+            let bytes = STANDARD.decode(encoded).context("图片 base64 解码失败")?;
+            return self.save_image(&bytes, "", job);
+        }
         let parsed = reqwest::Url::parse(url).context("服务端返回了无效图片地址")?;
         if !matches!(parsed.scheme(), "https" | "http")
             || !parsed.username().is_empty()
@@ -252,7 +287,11 @@ impl Api {
         if bytes.len() > 100 * 1024 * 1024 {
             bail!("返回图片超过 100 MB，已停止下载");
         }
-        let format = image::guess_format(&bytes).context("下载内容不是受支持的图片")?;
+        self.save_image(&bytes, url, job)
+    }
+
+    fn save_image(&self, bytes: &[u8], url: &str, job: &Job) -> Result<ImageAsset> {
+        let format = image::guess_format(bytes).context("下载内容不是受支持的图片")?;
         let extension = match format {
             image::ImageFormat::Png => "png",
             image::ImageFormat::Jpeg => "jpeg",
@@ -302,7 +341,7 @@ fn response_json(mut response: Response) -> Result<Value> {
     let mut bytes = Vec::new();
     response
         .by_ref()
-        .take(1024 * 1024)
+        .take(150 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .context("无法读取 API 响应")?;
     let text = String::from_utf8_lossy(&bytes);
@@ -374,6 +413,10 @@ fn error_excerpt(source: &str, limit: usize) -> String {
 }
 
 fn image_urls(value: &Value) -> Result<Option<Vec<String>>> {
+    let value = value
+        .get("result")
+        .filter(|v| !v.is_null())
+        .unwrap_or(value);
     let Some(data) = value.get("data") else {
         return Ok(None);
     };
@@ -388,7 +431,12 @@ fn image_urls(value: &Value) -> Result<Option<Vec<String>>> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .context("图片结果缺少 url 字段")
+                .or_else(|| {
+                    item.get("b64_json")
+                        .and_then(Value::as_str)
+                        .map(|encoded| format!("data:image/png;base64,{encoded}"))
+                })
+                .context("图片结果缺少 url 或 b64_json 字段")
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Some(urls))
@@ -630,16 +678,16 @@ mod tests {
         assert!(completed);
         let requests = handle.join().unwrap();
         assert!(requests[0].starts_with(if mode == Mode::Generate {
-            "POST /v1/images/generations"
+            "POST /v1/images/generations/async "
         } else {
-            "POST /v1/images/edits"
+            "POST /v1/images/edits/async "
         }));
         let payload: Value =
             serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(payload["async"], true);
+        assert!(payload.get("async").is_none());
         assert_eq!(payload["n"], 1);
         assert_eq!(payload["size"], "1280x768");
-        assert!(requests[1].starts_with("GET /v1/tasks/task_abc"));
+        assert!(requests[1].starts_with("GET /v1/images/tasks/task_abc"));
         assert!(
             requests[0]
                 .to_lowercase()
@@ -681,17 +729,17 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("上游生成失败"));
         let requests = handle.join().unwrap();
-        assert!(requests[0].starts_with("POST /v1/images/edits"));
+        assert!(requests[0].starts_with("POST /v1/images/edits/async "));
         let body = payload(&requests[0]);
-        assert_eq!(body["async"], true);
+        assert!(body.get("async").is_none());
         assert_eq!(body["n"], 1);
         assert_eq!(body["model"], "gpt-image-2.5-sunburst");
         assert_eq!(body["quality"], "max");
         assert_eq!(body["output_format"], "png");
         assert!(body.get("background").is_none());
-        assert_eq!(body["image"].as_array().unwrap().len(), 3);
+        assert_eq!(body["images"].as_array().unwrap().len(), 3);
         for (index, (_, _, mime)) in sources.iter().enumerate() {
-            let encoded = body["image"][index]
+            let encoded = body["images"][index]["image_url"]
                 .as_str()
                 .unwrap()
                 .strip_prefix(&format!("data:{mime};base64,"))
@@ -750,11 +798,11 @@ mod tests {
         let requests = handle.join().unwrap();
         assert_eq!(requests.len(), 42);
         for (index, request) in requests.iter().enumerate() {
-            assert!(request.starts_with("POST /v1/images/edits"));
+            assert!(request.starts_with("POST /v1/images/edits/async "));
             let body = payload(request);
-            assert_eq!(body["image"].as_array().unwrap().len(), 1);
+            assert_eq!(body["images"].as_array().unwrap().len(), 1);
             assert_eq!(body["prompt"], "将背景替换为蓝色渐变，保留主体");
-            let encoded = body["image"][0]
+            let encoded = body["images"][0]["image_url"]
                 .as_str()
                 .unwrap()
                 .strip_prefix("data:image/png;base64,")
@@ -826,7 +874,7 @@ mod tests {
             api.run(&request, "test-key", &AtomicBool::new(false), |_| true)
                 .is_err()
         );
-        assert!(handle.join().unwrap()[0].starts_with("GET /v1/tasks/previous_task"));
+        assert!(handle.join().unwrap()[0].starts_with("GET /v1/images/tasks/previous_task"));
     }
 
     #[test]
@@ -897,13 +945,24 @@ mod tests {
             assert!(!message.contains("<html>"));
             let requests = handle.join().unwrap();
             assert_eq!(requests.len(), 1);
-            assert!(requests[0].starts_with("POST /v1/images/edits"));
+            assert!(requests[0].starts_with("POST /v1/images/edits/async "));
         }
         assert_eq!(error_excerpt(&"错".repeat(1000), 600).chars().count(), 600);
     }
 
     #[test]
     fn rejects_malformed_success_and_handles_auth_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = source_image(image::ImageFormat::Png, 0);
+        let result =
+            json!({"status":"completed", "result":{"data":[{"b64_json":STANDARD.encode(&bytes)}]}});
+        let urls = image_urls(&result).unwrap().unwrap();
+        let asset = Api::new()
+            .unwrap()
+            .download(&urls[0], &job("http://127.0.0.1:1", directory.path()))
+            .unwrap();
+        assert_eq!(std::fs::read(asset.path).unwrap(), bytes);
+        assert!(asset.url.is_empty());
         assert!(image_urls(&json!({"data":[]})).is_err());
         assert!(image_urls(&json!({"data":[{}]})).is_err());
         let (base, handle) = server(vec![(

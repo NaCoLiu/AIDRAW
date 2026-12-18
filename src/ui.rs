@@ -1,7 +1,7 @@
 use crate::{
     api::{self, Event, Job},
     model::{
-        self, CUTOUT_PROMPT, Drawing, FORMATS, ImageAsset, Library, MODELS, Mode, QUALITIES, SIZES,
+        self, CUTOUT_PROMPT, Drawing, FORMATS, ImageAsset, Library, Mode, QUALITIES, SIZES,
         Session, Status, Store,
     },
 };
@@ -79,6 +79,7 @@ pub struct Studio {
     base_url: Entity<InputState>,
     key_input: Entity<InputState>,
     api_key: String,
+    models_loading: bool,
     model: Choice,
     quality: Choice,
     size: Choice,
@@ -150,7 +151,7 @@ impl Studio {
         });
         let base_url = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://rightapi.ai/v1")
+                .placeholder("https://api.initapi.ai/v1")
                 .default_value(settings.base_url.clone())
         });
         let key_input = cx.new(|cx| {
@@ -159,7 +160,7 @@ impl Studio {
                 .masked(true)
                 .default_value(api_key.clone())
         });
-        let model = choice(MODELS, &settings.model, window, cx);
+        let model = choice(&[settings.model.as_str()], &settings.model, window, cx);
         let quality = choice(QUALITIES, &settings.quality, window, cx);
         let custom_size = !SIZES.contains(&settings.size.as_str());
         let mut size_choices = SIZES.to_vec();
@@ -252,7 +253,7 @@ impl Studio {
                 cx.notify();
             }
         }));
-        Self {
+        let mut studio = Self {
             library,
             store,
             storage_error,
@@ -262,6 +263,7 @@ impl Studio {
             base_url,
             key_input,
             api_key,
+            models_loading: false,
             model,
             quality,
             size,
@@ -281,7 +283,59 @@ impl Studio {
             scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
             save_task: None,
+        };
+        studio.refresh_models(window, cx);
+        studio
+    }
+
+    fn refresh_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.models_loading || self.api_key.trim().is_empty() {
+            return;
         }
+        self.models_loading = true;
+        let settings = self.library.settings.clone();
+        let key = self.api_key.clone();
+        let (sender, receiver) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let result = api::Api::new()
+                .and_then(|api| api.models(&settings, &key))
+                .map_err(|error| format!("{error:#}").replace(&key, "[已隐藏]"));
+            let _ = sender.send_blocking(result);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(result) = receiver.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.models_loading = false;
+                    match result {
+                        Ok(models) => {
+                            let selected = if models.contains(&this.library.settings.model) {
+                                this.library.settings.model.clone()
+                            } else {
+                                models[0].clone()
+                            };
+                            this.model.update(cx, |state, cx| {
+                                state.set_items(
+                                    models.into_iter().map(SharedString::from).collect(),
+                                    window,
+                                    cx,
+                                );
+                                state.set_selected_value(
+                                    &SharedString::from(selected.clone()),
+                                    window,
+                                    cx,
+                                );
+                            });
+                            this.library.settings.model = selected;
+                            this.library.settings.normalize_model();
+                            this.persist();
+                        }
+                        Err(error) => this.message(true, format!("模型列表获取失败：{error}"), cx),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn sync_custom_size(&mut self, cx: &App) {
@@ -378,7 +432,7 @@ impl Studio {
         self.persist();
         cx.notify();
     }
-    fn apply_settings(&mut self, cx: &mut Context<Self>) {
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut settings = self.library.settings.clone();
         settings.base_url = self
             .base_url
@@ -405,13 +459,14 @@ impl Studio {
         if let Err(error) = result {
             self.message(
                 true,
-                format!("密钥未能写入系统凭据：{error:#}。可设置 RIGHTAPI_API_KEY 环境变量。"),
+                format!("密钥未能写入系统凭据：{error:#}。可设置 INITAPI_API_KEY 环境变量。"),
                 cx,
             );
             return;
         }
         self.library.settings = settings;
         self.api_key = key;
+        self.refresh_models(window, cx);
         self.persist();
         self.settings_open = false;
         self.message(false, "连接设置已保存", cx);
@@ -516,7 +571,7 @@ impl Studio {
         }
         if self.api_key.trim().is_empty() {
             self.settings_open = true;
-            self.message(true, "请填写 RightAPI API Key 并保存设置", cx);
+            self.message(true, "请填写 InitAPI API Key 并保存设置", cx);
             return;
         }
         if self.mode != Mode::Generate && self.references.is_empty() {
@@ -1125,7 +1180,7 @@ impl Studio {
                             .child(hint(if self.api_key.is_empty() {
                                 "尚未配置 API Key"
                             } else {
-                                "RightAPI · 已配置密钥"
+                                "InitAPI · 已配置密钥"
                             })),
                     )
                     .child(hint("Ctrl+N 新项目")),
@@ -1228,19 +1283,20 @@ impl Studio {
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div().id("settings-page").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().p_8().gap_6()
             .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).child("连接你的创作引擎"))
-            .child(hint("接入 RightAPI，使用 GPT Image 系列生成和编辑图片。"))
+            .child(hint("接入 InitAPI，使用 GPT Image 系列生成和编辑图片。"))
             .child(div().flex().flex_col().max_w(px(700.)).p_6().gap_5().rounded_xl().bg(rgb(0x20242c)).border_1().border_color(rgb(0x343b46))
-                .child(div().flex().flex_col().gap_2().child("API 地址").child(Input::new(&self.base_url)).child(hint("默认 https://rightapi.ai/v1，地址需包含 /v1。")))
+                .child(div().flex().flex_col().gap_2().child("API 地址").child(Input::new(&self.base_url)).child(hint("默认 https://api.initapi.ai/v1，地址需包含 /v1。")))
                 .child(div().flex().flex_col().gap_2().child("API Key").child(Input::new(&self.key_input)).child(hint("密钥保存在系统凭据库（Windows 凭据管理器 / macOS 钥匙串），不写入会话文件。留空保存可清除密钥。")))
                 .child(div().flex().gap_3()
-                    .child(Button::new("save-settings").primary().icon(IconName::Check).label("保存设置").on_click(cx.listener(|this, _, _, cx| this.apply_settings(cx))))
+                    .child(Button::new("save-settings").primary().icon(IconName::Check).label("保存设置").on_click(cx.listener(|this, _, window, cx| this.apply_settings(window, cx))))
+                    .child(Button::new("refresh-models").outline().label("刷新模型列表").disabled(self.models_loading).on_click(cx.listener(|this, _, window, cx| this.refresh_models(window, cx))))
                     .child(Button::new("back-to-work").outline().label("返回创作").on_click(cx.listener(|this, _, _, cx| { this.settings_open = false; cx.notify(); })))))
             .child(div().flex().flex_col().gap_3().max_w(px(700.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("本地资料库"))
                 .child(hint(self.store.as_ref().map(|s| s.root.display().to_string()).unwrap_or_else(|| "数据目录不可用".into())))
                 .child(hint("会话、提示词和生成图片自动保存在本机。图片编辑支持 PNG、JPEG、WebP 多图参考。"))
                 .child(Button::new("open-library").ghost().icon(IconName::FolderOpen).label("打开资料目录").on_click(cx.listener(|this, _, _, cx| { if let Some(store) = &this.store { cx.open_with_system(&store.root); } })))
-                .child(Button::new("api-docs").ghost().icon(IconName::ExternalLink).label("查看 RightAPI 接口文档").on_click(|_, _, cx| cx.open_url("https://docs.rightapi.ai/docs/rc_draw/openai.html"))))
+                .child(Button::new("api-docs").ghost().icon(IconName::ExternalLink).label("查看 InitAPI 接口文档").on_click(|_, _, cx| cx.open_url("https://initapi.ai/docs/#/image-generations"))))
     }
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -1688,11 +1744,7 @@ impl Studio {
                 .child(div().flex().flex_col().gap_3().pt_4().border_t_1().border_color(rgb(0x303944)).child("输出设置")
                     .child(div().flex().flex_col().gap_1().child(hint("模型")).child(Select::new(&self.model).w_full()))
                     .when(self.mode != Mode::Generate, |el| el.child(hint(
-                        if model::EDIT_MODELS.contains(&self.library.settings.model.as_str()) {
-                            "编辑支持 gpt-image-2、2.5-flare 和 2.5-sunburst。"
-                        } else {
-                            "当前为文生图兼容型号，请选择 gpt-image-2、2.5-flare 或 2.5-sunburst 进行编辑。"
-                        })))
+                        "图片编辑能力以当前密钥分组和所选模型的支持情况为准。")))
                     .child(div().flex().gap_3()
                         .child(div().flex_1().min_w_0().flex().flex_col().gap_1().child(hint("画面尺寸")).child(Select::new(&self.size).w_full()))
                         .child(div().flex_1().min_w_0().flex().flex_col().gap_1().child(hint("质量")).child(Select::new(&self.quality).w_full()))))

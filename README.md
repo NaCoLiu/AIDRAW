@@ -1,6 +1,6 @@
 # AIDRAW
 
-基于 Rust、GPUI 和 GPUI Kit 的 Windows / macOS 桌面图像工作室，按 RightAPI OpenAI 图像接口文档实现。
+基于 Rust、GPUI 和 GPUI Kit 的 Windows / macOS 桌面图像工作室，按 InitAPI OpenAI 图像接口文档实现。
 
 ## 运行
 
@@ -10,7 +10,7 @@
 cargo run
 ```
 
-打开左下角「连接设置」，填写 RightAPI API Key 并保存。默认 API 地址为 `https://rightapi.ai/v1`。也可通过 `RIGHTAPI_API_KEY` 环境变量提供密钥（启动时优先于系统凭据）。界面保存的密钥使用 Windows 凭据管理器或 macOS 钥匙串，不写入项目或会话 JSON。
+打开左下角「连接设置」，填写 InitAPI API Key 并保存。默认 API 地址为 `https://api.initapi.ai/v1`。也可通过 `INITAPI_API_KEY` 环境变量提供密钥（启动时优先于系统凭据）。界面保存的密钥使用 Windows 凭据管理器或 macOS 钥匙串，不写入项目或会话 JSON。
 
 ## GitHub Actions 打包
 
@@ -54,9 +54,9 @@ python3 scripts/package.py --target aarch64-apple-darwin
 - 图片：等比完整预览，棋盘格衬底方便查看透明区域；点击打开原图，支持保存、复用指令和继续编辑。「导出已完成」将当前项目所有已完成结果复制到所选位置的新目录，文件名保留原图名称并添加唯一标识，格式和透明通道保持原样。
 - 队列：全局最多同时处理 3 张，其余自动排队；单张失败不会阻塞后续任务，可按「全部 / 待完成 / 已完成 / 需关注」筛选。「暂停后续」只暂停尚未提交的任务，正在运行的任务继续完成；「暂停查询」仅停止本地查询，服务端仍可能运行。重启后，未提交任务可通过「继续队列」恢复；已知任务 ID 只继续查询，不重复提交，提交结果不明的任务不会自动重试。
 
-每个独立请求生成一张图，批量模式按实际图片数量建立队列。编辑与批量处理使用文档列出的 `gpt-image-2`、`gpt-image-2.5-flare` 或 `gpt-image-2.5-sunburst`；文生图保留 `gpt-image-2-vip`、`gpt-image-2.5` 兼容选项。`xhigh` / `max` 仅限 2.5 系列。不会自动替换已选模型，历史绘画记录保持原样，已知任务 ID 仍可继续查询。
+每个独立请求生成一张图，批量模式按实际图片数量建立队列。启动和保存连接设置时，通过 GET /v1/models 获取当前密钥可用的模型，设置页可手动刷新。模型编辑能力取决于密钥分组和上游通道。xhigh / max 支持 GPT Image 2.5、2.6 系列。
 
-图片编辑使用 `POST /v1/images/edits`，按文档以 JSON `image` 数组传递 Base64 data URL，保持参考图顺序；图片 MIME 按文件内容识别，支持中文文件名。`async` 为布尔值 `true`，`n` 为整数 `1`，不发送 `background: transparent`。文生图仍使用原有请求方式。
+图片生成使用 POST /v1/images/generations/async，编辑使用 POST /v1/images/edits/async。编辑请求通过 JSON images[].image_url 传递 Base64 data URL，保持参考图顺序并按内容识别 MIME。任务通过 GET /v1/images/tasks/{task_id} 查询，读取 result.data，支持 URL、data URL 和 b64_json 图片结果。现有批量编辑逐张提交异步任务。InitAPI 的 /images/batches 是需要 Gemini 分组权限的独立服务。
 
 连接超时与单次提交、下载请求的总超时均为 120 秒；连接耗时包含在该请求的总时限内。批量处理每张图独立计时，排队和其他图片的耗时不会累计到当前请求；融合编辑的多张参考图在同一次请求中上传，共用 120 秒时限。任务提交成功后，每个任务另有 10 分钟的总查询时限，单次查询最多 30 秒。
 
@@ -84,9 +84,6 @@ cargo build
 
 接口测试使用本地模拟服务，不调用付费 API。覆盖异步文生图与编辑出图、多图 JSON 上传及 MIME 识别、42 张独立批量请求与单张失败、不同批量数量、并发调度容量、暂停与重启恢复、结果下载、鉴权错误、502 网关详情与不自动重发、本地持久化和保留透明通道的批量导出。
 
-接口参考：<https://docs.rightapi.ai/docs/rc_draw/openai.html>
+接口参考：<https://initapi.ai/docs/#/image-generations>
 
 组件参考：<https://gpui-kit.com/component>
-
-
-curl -sS -X POST "https://rightapi.ai/v1/images/generations" \ -H "Authorization: Bearer sk-xxxxx" \ -H "Content-Type: application/json" \ -d '{"model": "gpt-image-2","prompt": "一只戴着太空头盔的橘猫，电影级光影","n": 1,"size": "1024x1024","async": true}'
